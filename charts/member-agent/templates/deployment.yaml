@@ -7,6 +7,9 @@
 {{- if and .Values.useKubeconfig (not .Values.config.hubKubeconfigSecretName) }}
 {{- fail "config.hubKubeconfigSecretName must be set when useKubeconfig is true (it names the Secret, key \"kubeconfig\", to mount as the hub kubeconfig)" }}
 {{- end }}
+{{- if and .Values.useKubeconfig .Values.config.backupHubURLs }}
+{{- fail "config.backupHubURLs must not be set when useKubeconfig is true (the kubeconfig's server URL is authoritative for the hub connection)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -57,6 +60,9 @@ spec:
             - --use-kubeconfig=true
             {{- else }}
             - --tls-insecure={{ .Values.tlsClientInsecure }}
+            {{- end }}
+            {{- if .Values.config.backupHubURLs }}
+            - "--backup-hub-urls={{ join ";" .Values.config.backupHubURLs }}"
             {{- end }}
             - --v={{ .Values.logVerbosity }}
             - -add_dir_header

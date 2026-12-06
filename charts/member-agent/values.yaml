@@ -30,6 +30,11 @@ namespace:
 config:
   provider: secret
   hubURL : https://<hub_cluster_api_server_ip>:<hub_cluster_port>
+  # backupHubURLs lists backup hub cluster API server URLs (HTTPS only). At startup, the member agent
+  # probes the readiness endpoint of hubURL and then of these URLs in order, connects to the first one
+  # that is ready, and exits if none is. The hub cluster CA (hubCA or CABundle) must be valid for every
+  # URL. Not supported when useKubeconfig is true.
+  backupHubURLs: []
   memberClusterName: membercluster-sample
   hubCA: <certificate-authority-data>
   identityKey: "identity-key-path"

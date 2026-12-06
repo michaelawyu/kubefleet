@@ -18,6 +18,9 @@ package options
 
 import (
 	"flag"
+	"fmt"
+	"net/url"
+	"strings"
 )
 
 // HubConnectivityOptions is a set of options that control how the KubeFleet
@@ -61,6 +64,18 @@ type HubConnectivityOptions struct {
 	//
 	// Mutually exclusive with UseCertificateAuth.
 	UseKubeConfig bool
+
+	// A list of backup hub cluster API server URLs (HTTPS only), specified as a semicolon-separated
+	// string on the command line.
+	//
+	// At startup, before running any controller, the member agent probes the readiness endpoint
+	// (/readyz) of the primary hub cluster URL (the `HUB_SERVER_URL` environment variable) and then of
+	// each backup URL in the given order, and connects to the first URL that is ready; if none is
+	// ready, the member agent exits. All URLs share the same TLS and authentication settings, so the
+	// hub cluster CA in use must be valid for every URL.
+	//
+	// Mutually exclusive with UseKubeConfig.
+	BackupHubURLs []string
 }
 
 // AddFlags adds flags for HubConnectivityOptions to the specified FlagSet.
@@ -82,4 +97,43 @@ func (o *HubConnectivityOptions) AddFlags(flags *flag.FlagSet) {
 		"use-kubeconfig",
 		false,
 		"Use a kubeconfig file for the hub cluster connection instead of the refresh-token sidecar or --use-ca-auth. Requires the KUBE_CONFIG_PATH environment variable to also be set. Mutually exclusive with --use-ca-auth.")
+
+	flags.Var(
+		newBackupHubURLsValue(&o.BackupHubURLs),
+		"backup-hub-urls",
+		"A semicolon-separated list of backup hub cluster API server URLs (HTTPS only). At startup, the member agent probes the primary hub cluster URL (the HUB_SERVER_URL environment variable) and then these URLs in order, and connects to the first one that is ready. Mutually exclusive with --use-kubeconfig.")
+}
+
+// BackupHubURLsValue is a flag value that parses a semicolon-separated list of hub cluster URLs.
+type BackupHubURLsValue []string
+
+func (v *BackupHubURLsValue) String() string {
+	if v == nil {
+		return ""
+	}
+	return strings.Join(*v, ";")
+}
+
+func (v *BackupHubURLsValue) Set(s string) error {
+	hubURLs := []string{}
+	for _, rawURL := range strings.Split(s, ";") {
+		hubURL := strings.TrimSpace(rawURL)
+		if hubURL == "" {
+			continue
+		}
+		parsedURL, err := url.Parse(hubURL)
+		if err != nil {
+			return fmt.Errorf("failed to parse backup hub URL %q: %w", hubURL, err)
+		}
+		if parsedURL.Scheme != "https" || parsedURL.Host == "" {
+			return fmt.Errorf("backup hub URL %q is invalid: must be an absolute HTTPS URL", hubURL)
+		}
+		hubURLs = append(hubURLs, hubURL)
+	}
+	*v = hubURLs
+	return nil
+}
+
+func newBackupHubURLsValue(p *[]string) *BackupHubURLsValue {
+	return (*BackupHubURLsValue)(p)
 }

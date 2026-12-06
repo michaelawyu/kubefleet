@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -382,6 +386,142 @@ func Test_buildHubConfig(t *testing.T) {
 		assert.Empty(t, config.TLSClientConfig.CertFile)
 		assert.Empty(t, config.TLSClientConfig.KeyFile)
 	})
+}
+
+// Test_selectHubURL tests that the first ready hub cluster URL, in the given order, is selected.
+func Test_selectHubURL(t *testing.T) {
+	newHubServer := func(handler http.HandlerFunc) *httptest.Server {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/readyz", handler)
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	readyHub1 := newHubServer(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	readyHub2 := newHubServer(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	notReadyHub := newHubServer(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	hangingHub := newHubServer(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	unreachableHub := httptest.NewServer(http.NotFoundHandler())
+	unreachableHub.Close()
+
+	testCases := []struct {
+		name      string
+		hubURLs   []string
+		want      string
+		wantErred bool
+	}{
+		{
+			name:    "primary URL is ready",
+			hubURLs: []string{readyHub1.URL, readyHub2.URL},
+			want:    readyHub1.URL,
+		},
+		{
+			name:    "primary URL is not ready, backup URL is ready",
+			hubURLs: []string{notReadyHub.URL, readyHub1.URL},
+			want:    readyHub1.URL,
+		},
+		{
+			name:    "primary URL is unreachable, first backup URL times out, second backup URL is ready",
+			hubURLs: []string{unreachableHub.URL, hangingHub.URL, readyHub2.URL, readyHub1.URL},
+			want:    readyHub2.URL,
+		},
+		{
+			name:      "no URL is ready",
+			hubURLs:   []string{unreachableHub.URL, notReadyHub.URL, hangingHub.URL},
+			wantErred: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := selectHubURL(context.Background(), &rest.Config{}, tc.hubURLs, 500*time.Millisecond)
+			if tc.wantErred {
+				if err == nil {
+					t.Fatalf("selectHubURL(%v) = %v, want an error", tc.hubURLs, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("selectHubURL(%v) = %v, want no error", tc.hubURLs, err)
+			}
+			if got != tc.want {
+				t.Errorf("selectHubURL(%v) = %v, want %v", tc.hubURLs, got, tc.want)
+			}
+		})
+	}
+}
+
+// Test_watchHubConnectivity tests that the hub connectivity check errs only after the number of consecutive
+// failed probes reaches the threshold, and stops without an error when the context is cancelled.
+func Test_watchHubConnectivity(t *testing.T) {
+	testCases := []struct {
+		name string
+		// isReady reports whether the hub cluster is ready at the n-th probe (starting from 1).
+		isReady func(n int64) bool
+		// cancelAtProbe cancels the context at the given probe; 0 means never.
+		cancelAtProbe int64
+		wantProbes    int64
+		wantErred     bool
+	}{
+		{
+			name:          "hub cluster stays ready",
+			isReady:       func(_ int64) bool { return true },
+			cancelAtProbe: 5,
+			wantProbes:    5,
+		},
+		{
+			name: "intermittent failures below the threshold",
+			// Every third probe succeeds, so there are never 3 consecutive failures.
+			isReady:       func(n int64) bool { return n%3 == 0 },
+			cancelAtProbe: 9,
+			wantProbes:    9,
+		},
+		{
+			name:       "hub cluster becomes not ready",
+			isReady:    func(n int64) bool { return n <= 2 },
+			wantProbes: 5,
+			wantErred:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var probes atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+				n := probes.Add(1)
+				if n == tc.cancelAtProbe {
+					cancel()
+				}
+				if tc.isReady(n) {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			})
+			hub := httptest.NewServer(mux)
+			defer hub.Close()
+
+			err := watchHubConnectivity(ctx, &rest.Config{}, hub.URL, 10*time.Millisecond, 3, time.Second)
+			if gotErred := err != nil; gotErred != tc.wantErred {
+				t.Fatalf("watchHubConnectivity() = %v, want erred %t", err, tc.wantErred)
+			}
+			if got := probes.Load(); got != tc.wantProbes {
+				t.Errorf("watchHubConnectivity() sent %d probes, want %d", got, tc.wantProbes)
+			}
+		})
+	}
 }
 
 // fakeMemberController records the calls it gets and fails with err.

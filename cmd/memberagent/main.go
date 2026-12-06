@@ -86,6 +86,17 @@ const (
 // changes made only on the member cluster side are picked up quickly; it is not a supported setting.
 const testOnlyPlacementPolicyWorkApplierMaxRequeueDelayEnvVarName = "TEST_ONLY_PLACEMENT_POLICY_WORK_APPLIER_MAX_REQUEUE_DELAY_SECONDS"
 
+// hubURLProbeTimeout is the timeout of each readiness probe sent to a hub cluster URL at startup.
+const hubURLProbeTimeout = 5 * time.Second
+
+// Settings for the periodic connectivity checks against the selected hub cluster URL, which start after the
+// initial hub cluster URL selection succeeds. The member agent exits (and gets restarted) once the given number of
+// consecutive checks fail, so that it can re-select a usable hub cluster URL at startup.
+const (
+	hubConnectivityCheckInterval    = 15 * time.Second
+	hubConnectivityFailureThreshold = 3
+)
+
 var (
 	scheme = runtime.NewScheme()
 )
@@ -199,7 +210,28 @@ func main() {
 		hubOpts.PprofBindAddress = fmt.Sprintf("127.0.0.1:%d", opts.CtrlManagerOptions.HubManagerOpts.PprofPort)
 	}
 
-	if err := Start(ctrl.SetupSignalHandler(), hubConfig, memberConfig, hubOpts, memberOpts, *opts); err != nil {
+	ctx := ctrl.SetupSignalHandler()
+
+	// Probe the primary hub cluster URL and then the backup ones in order before starting the
+	// controllers, and connect to the first URL that is ready.
+	hubURLs := append([]string{hubConfig.Host}, opts.HubConnectivityOpts.BackupHubURLs...)
+	selectedHubURL, err := selectHubURL(ctx, hubConfig, hubURLs, hubURLProbeTimeout)
+	if err != nil {
+		klog.ErrorS(err, "Failed to find a usable hub cluster URL", "hubURLs", hubURLs)
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+	hubConfig.Host = selectedHubURL
+
+	// Keep checking the connectivity to the selected hub cluster URL in the background; exit if the hub cluster
+	// stays unreachable, so that the member agent gets restarted and re-selects a usable hub cluster URL.
+	go func(hubProbeConfig *rest.Config) {
+		if err := watchHubConnectivity(ctx, hubProbeConfig, selectedHubURL, hubConnectivityCheckInterval, hubConnectivityFailureThreshold, hubURLProbeTimeout); err != nil {
+			klog.ErrorS(err, "Lost connectivity to the hub cluster, exiting to restart the member agent", "hubURL", selectedHubURL)
+			klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+		}
+	}(rest.CopyConfig(hubConfig))
+
+	if err := Start(ctx, hubConfig, memberConfig, hubOpts, memberOpts, *opts); err != nil {
 		klog.ErrorS(err, "Failed to start the controllers for the member agent")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
@@ -331,6 +363,75 @@ func applyHubKubeHeader(hubConfig *rest.Config) (*rest.Config, error) {
 		}
 	}
 	return hubConfig, nil
+}
+
+// selectHubURL probes the readiness endpoint of each of the given hub cluster URLs in order, with
+// the TLS and authentication settings of hubConfig, and returns the first URL that is ready.
+func selectHubURL(ctx context.Context, hubConfig *rest.Config, hubURLs []string, probeTimeout time.Duration) (string, error) {
+	probeErrs := make([]error, 0, len(hubURLs))
+	for i, hubURL := range hubURLs {
+		klog.V(1).InfoS("Probing hub cluster URL", "hubURL", hubURL, "attempt", i+1, "totalURLs", len(hubURLs), "timeout", probeTimeout)
+		if err := probeHubURL(ctx, hubConfig, hubURL, probeTimeout); err != nil {
+			klog.V(1).ErrorS(err, "Hub cluster URL is not ready", "hubURL", hubURL, "attempt", i+1, "totalURLs", len(hubURLs))
+			probeErrs = append(probeErrs, fmt.Errorf("hub cluster URL %s is not ready: %w", hubURL, err))
+			if i+1 < len(hubURLs) {
+				klog.Warningf("Hub cluster URL %s is not ready (%v); falling back to backup hub cluster URL %s (%d of %d)", hubURL, err, hubURLs[i+1], i+1, len(hubURLs)-1)
+			}
+			continue
+		}
+		klog.V(1).InfoS("Hub cluster URL is ready, selected it for the hub cluster connection", "hubURL", hubURL, "attempt", i+1, "totalURLs", len(hubURLs))
+		return hubURL, nil
+	}
+	return "", fmt.Errorf("none of the hub cluster URLs is ready: %w", errors.Join(probeErrs...))
+}
+
+// watchHubConnectivity probes the readiness endpoint of the hub cluster at hubURL every interval, and returns
+// an error once failureThreshold consecutive probes fail. It returns nil when ctx is cancelled.
+func watchHubConnectivity(ctx context.Context, hubConfig *rest.Config, hubURL string, interval time.Duration, failureThreshold int, probeTimeout time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	consecutiveFailures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+
+		klog.V(1).InfoS("Checking hub cluster connectivity", "hubURL", hubURL)
+		err := probeHubURL(ctx, hubConfig, hubURL, probeTimeout)
+		if ctx.Err() != nil {
+			// The member agent is shutting down; the probe failure (if any) is not a connectivity issue.
+			return nil
+		}
+		if err == nil {
+			klog.V(1).InfoS("Hub cluster is ready", "hubURL", hubURL)
+			consecutiveFailures = 0
+			continue
+		}
+
+		consecutiveFailures++
+		if consecutiveFailures >= failureThreshold {
+			return fmt.Errorf("%d consecutive readiness probes to hub cluster URL %s failed: %w", consecutiveFailures, hubURL, err)
+		}
+		klog.Warningf("Hub cluster URL %s is not ready (consecutive failure %d of %d before exiting): %v", hubURL, consecutiveFailures, failureThreshold, err)
+	}
+}
+
+// probeHubURL sends a readiness probe (GET /readyz) to the hub cluster API server at hubURL.
+func probeHubURL(ctx context.Context, hubConfig *rest.Config, hubURL string, probeTimeout time.Duration) error {
+	probeConfig := rest.CopyConfig(hubConfig)
+	probeConfig.Host = hubURL
+	probeConfig.Timeout = probeTimeout
+	client, err := discovery.NewDiscoveryClientForConfig(probeConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create client: %w", err)
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	return client.RESTClient().Get().AbsPath("/readyz").Do(probeCtx).Error()
 }
 
 // Start the member controllers with the supplied config

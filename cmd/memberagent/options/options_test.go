@@ -70,6 +70,30 @@ func TestHubConnectivityOptions(t *testing.T) {
 				UseKubeConfig:        true,
 			},
 		},
+		{
+			name:        "backup hub URLs specified, with whitespaces and empty entries",
+			flagSetName: "backupHubURLsSpecified",
+			args: []string{
+				"--backup-hub-urls= https://backup-1.example.com ;;https://backup-2.example.com:6443/prefix;",
+			},
+			wantHubConnectOpts: HubConnectivityOptions{
+				BackupHubURLs: []string{"https://backup-1.example.com", "https://backup-2.example.com:6443/prefix"},
+			},
+		},
+		{
+			name:             "backup hub URLs with a non-HTTPS URL",
+			flagSetName:      "backupHubURLsNonHTTPS",
+			args:             []string{"--backup-hub-urls=https://backup-1.example.com;http://backup-2.example.com"},
+			wantErred:        true,
+			wantErrMsgSubStr: "must be an absolute HTTPS URL",
+		},
+		{
+			name:             "backup hub URLs with a URL without scheme",
+			flagSetName:      "backupHubURLsNoScheme",
+			args:             []string{"--backup-hub-urls=backup-1.example.com:6443"},
+			wantErred:        true,
+			wantErrMsgSubStr: "must be an absolute HTTPS URL",
+		},
 	}
 
 	for _, tc := range testCases {

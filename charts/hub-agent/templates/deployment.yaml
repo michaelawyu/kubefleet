@@ -1,6 +1,9 @@
 {{- if and (not .Values.useCertManager) (gt (.Values.replicaCount | int) 1) }}
 {{- fail "ERROR: replicaCount > 1 requires useCertManager=true (self-signed certificates cannot be shared across replicas)" }}
 {{- end }}
+{{- if and .Values.runAsExternalController (not .Values.hubKubeconfigSecretName) }}
+{{- fail "ERROR: runAsExternalController=true requires hubKubeconfigSecretName to be set (the chart does not install a ServiceAccount for the hub agent in this mode)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,7 +21,9 @@ spec:
       labels:
         {{- include "hub-agent.selectorLabels" . | nindent 8 }}
     spec:
+      {{- if not .Values.runAsExternalController }}
       serviceAccountName: {{ include "hub-agent.fullname" . }}-sa
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -97,6 +102,10 @@ spec:
               fieldRef:
                 apiVersion: v1
                 fieldPath: metadata.namespace
+          {{- if .Values.hubKubeconfigSecretName }}
+          - name: KUBECONFIG
+            value: /etc/kubefleet/hub-kubeconfig/kubeconfig
+          {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- if .Values.useCertManager }}
@@ -110,6 +119,11 @@ spec:
             mountPath: {{ .Values.additionalConfigDataMountPath }}
             readOnly: true
           {{- end }}
+          {{- if .Values.hubKubeconfigSecretName }}
+          - name: hub-kubeconfig
+            mountPath: /etc/kubefleet/hub-kubeconfig
+            readOnly: true
+          {{- end }}
           {{- else }}
           volumeMounts:
           - name: webhook-cert
@@ -121,6 +135,11 @@ spec:
           {{- if .Values.additionalConfigData }}
           - name: additional-config
             mountPath: {{ .Values.additionalConfigDataMountPath }}
+            readOnly: true
+          {{- end }}
+          {{- if .Values.hubKubeconfigSecretName }}
+          - name: hub-kubeconfig
+            mountPath: /etc/kubefleet/hub-kubeconfig
             readOnly: true
           {{- end }}
           {{- end }}
@@ -139,6 +158,11 @@ spec:
       - name: additional-config
         configMap:
           name: {{ include "hub-agent.fullname" . }}-config
+      {{- end }}
+      {{- if .Values.hubKubeconfigSecretName }}
+      - name: hub-kubeconfig
+        secret:
+          secretName: {{ .Values.hubKubeconfigSecretName }}
       {{- end }}
       {{- with .Values.affinity }}
       affinity:

@@ -33,6 +33,16 @@ resourceChangesCollectionDuration: 15s
 
 namespace: fleet-system
 
+# runAsExternalController skips installing the hub agent ServiceAccount, ClusterRole, and ClusterRoleBinding,
+# for setups where the hub agent authenticates to the hub cluster with an externally managed identity.
+# Requires hubKubeconfigSecretName to be set; the identity in that kubeconfig must be granted the necessary
+# permissions separately.
+runAsExternalController: false
+# hubKubeconfigSecretName names a Secret (key "kubeconfig") in the release namespace containing a kubeconfig
+# for accessing the hub cluster. When set, the Secret is mounted and passed to the hub agent via the KUBECONFIG
+# environment variable; otherwise the hub agent uses the in-cluster config.
+hubKubeconfigSecretName: ""
+
 resources:
   limits:
     cpu: 500m

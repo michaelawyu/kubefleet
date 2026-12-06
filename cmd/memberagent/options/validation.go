@@ -33,6 +33,10 @@ func (o *Options) Validate() field.ErrorList {
 		errs = append(errs, field.Invalid(newPath.Child("HubConnectivityOpts").Child("UseKubeConfig"), o.HubConnectivityOpts.UseKubeConfig, "UseCertificateAuth and UseKubeConfig must not both be set"))
 	}
 
+	if o.HubConnectivityOpts.UseKubeConfig && len(o.HubConnectivityOpts.BackupHubURLs) > 0 {
+		errs = append(errs, field.Invalid(newPath.Child("HubConnectivityOpts").Child("BackupHubURLs"), o.HubConnectivityOpts.BackupHubURLs, "BackupHubURLs must not be set when UseKubeConfig is set"))
+	}
+
 	// Cross-field validation for controller manager options.
 	if float64(o.CtrlManagerOptions.HubManagerOpts.Burst) < o.CtrlManagerOptions.HubManagerOpts.QPS {
 		errs = append(errs, field.Invalid(newPath.Child("HubManagerOpts").Child("Burst"), o.CtrlManagerOptions.HubManagerOpts.Burst, "The burst limit for hub cluster client-side throttling must be greater than or equal to its QPS limit"))

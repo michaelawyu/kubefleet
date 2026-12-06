@@ -73,6 +73,15 @@ func TestValidate(t *testing.T) {
 				field.Invalid(newPath.Child("HubConnectivityOpts").Child("UseKubeConfig"), true, "UseCertificateAuth and UseKubeConfig must not both be set"),
 			},
 		},
+		"backup hub URLs with use kubeconfig": {
+			opt: newTestOptions(func(option *Options) {
+				option.HubConnectivityOpts.UseKubeConfig = true
+				option.HubConnectivityOpts.BackupHubURLs = []string{"https://backup.example.com"}
+			}),
+			want: field.ErrorList{
+				field.Invalid(newPath.Child("HubConnectivityOpts").Child("BackupHubURLs"), []string{"https://backup.example.com"}, "BackupHubURLs must not be set when UseKubeConfig is set"),
+			},
+		},
 		"hub burst less than hub QPS": {
 			opt: newTestOptions(func(option *Options) {
 				option.CtrlManagerOptions.HubManagerOpts.QPS = 200

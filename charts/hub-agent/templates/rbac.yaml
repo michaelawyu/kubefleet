@@ -1,3 +1,4 @@
+{{- if not .Values.runAsExternalController }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -260,3 +261,4 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "hub-agent.fullname" . }}-sa
     namespace: {{ .Values.namespace }}
+{{- end }}
